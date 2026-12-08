@@ -51,9 +51,25 @@ class StubPrintDialog:
         return printing.PrintOptions(height_mm=StubPrintDialog.height, flatten=True)
 
 
+class StubSplitDialog:
+    """Remplace « Séparer les personnages » (fenêtre modale) : mêmes arguments, choix programmé."""
+
+    seen = []
+    accept = True
+
+    def __init__(self, parent, image, alpha):
+        StubSplitDialog.seen.append((image, alpha))
+        self.chosen_image = Image.new("RGBA", (100, 140), (200, 60, 40, 255)) if StubSplitDialog.accept else None
+        self.chosen_index = 2
+
+    def exec(self):
+        return 1 if StubSplitDialog.accept else 0
+
+
 class FakeEngine:
     def __init__(self, fail=False):
         self.fail = fail
+        self.foreground_calls = 0
         self.exports = []
         self.sg_ready = False
         self.sg_calls = []
@@ -110,7 +126,8 @@ class FakeEngine:
         preview = trimesh.creation.icosphere(subdivisions=3)
         c = np.zeros((len(preview.vertices), 4), np.uint8); c[:] = (30, 90, 200, 255)
         preview.visual = trimesh.visual.ColorVisuals(preview, vertex_colors=c)
-        return {"glb": glb, "mesh": preview, "notes": ["Note factice TRELLIS."], "res": 1024, "fine": texture == "fine"}
+        return {"glb": glb, "mesh": preview, "mesh_view": box, "notes": ["Note factice TRELLIS."], "res": 1024,
+                "fine": texture == "fine"}
 
     def export_trellis(self, result, path, progress):
         return studio.Engine.export_trellis(None, result, path, progress)
@@ -151,6 +168,12 @@ class FakeEngine:
         progress("Détourage factice…")
         time.sleep(0.15)
         return image.convert("RGB")
+
+    def foreground(self, image, progress):
+        self.foreground_calls += 1
+        progress("Détourage factice…")
+        time.sleep(0.1)
+        return (np.asarray(image.convert("L")) < 225).astype(np.float32)
 
     def generate(self, prepared, resolution, progress):
         progress("Génération factice…")
@@ -241,6 +264,35 @@ win.drop.set_dragging(True)
 win.grab().save(str(OUT / "02_depot_survol.png"))
 win.drop.set_dragging(False)
 win.grab().save(str(OUT / "03_image_chargee.png"))
+
+# 2b) Séparer les personnages : bouton, détourage de l'image entière, fenêtre, choix, retour à l'image d'origine
+check("« Séparer les personnages » : visible dès qu'une image est chargée", win.btn_split.isVisibleTo(win) and win.btn_split.isEnabled())
+studio.SplitDialog = StubSplitDialog
+StubSplitDialog.accept = False
+win.on_split()
+check("séparer : le détourage tourne en tâche de fond (boutons figés)", win._task is not None and not win.btn_split.isEnabled()
+      and not win.btn_generate.isEnabled())
+check("séparer : la fenêtre s'ouvre avec l'image et son détourage",
+      wait_until(lambda: win._task is None and StubSplitDialog.seen)
+      and StubSplitDialog.seen[0][0] is win.input_image and StubSplitDialog.seen[0][1].shape == (480, 640))
+check("séparer : fermée sans choix, l'image reste celle d'origine", win.input_name == "objet_test"
+      and win.input_image.size == (640, 480) and "inchangée" in win.status.text())
+win.on_split()
+check("séparer : deuxième ouverture sans nouveau détourage (mémorisé)", win._task is None and engine.foreground_calls == 1
+      and len(StubSplitDialog.seen) == 2)
+StubSplitDialog.accept = True
+win.on_split()
+check("séparer : le personnage choisi devient l'image à générer",
+      win.input_image.size == (100, 140) and win.input_name == "objet_test_perso2" and "Personnage 2" in win.status.text())
+check("séparer : l'image d'origine reste mémorisée pour les autres personnages",
+      win._split_state is not None and win._split_state["name"] == "objet_test")
+win.on_split()
+check("séparer : on peut rouvrir la fenêtre sur l'image d'origine, sans nouveau détourage",
+      engine.foreground_calls == 1 and StubSplitDialog.seen[-1][0].size == (640, 480))
+win.load_path(str(test_png))
+check("séparer : charger une autre image oublie la séparation précédente",
+      win._split_state is None and win.input_name == "objet_test" and win.input_image.size == (640, 480))
+check("séparer : jamais de boîte de dialogue modale d'erreur", not dialogs)
 
 # 3) Aperçu du détourage
 win.on_preview()

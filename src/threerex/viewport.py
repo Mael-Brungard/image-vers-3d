@@ -4,6 +4,9 @@ viewport.py - zone centrale de ThreeRex : visualiseur 3D, pages (vide, calcul, r
 Le visualiseur 3D (pyqtgraph/OpenGL) se commande à la souris : clic gauche = geste du mode choisi (pivoter, déplacer ou zoomer),
 molette = zoom, clic milieu = déplacer, clic droit = zoom. Les effets visuels (particules, transition) se mettent en pause
 pendant un geste et ne touchent jamais à la scène 3D elle-même.
+
+Le modèle est dessiné par `lit_mesh.py` (texture réelle, éclairage de studio, ombre de contact). Si ce dessin échoue sur une
+machine (pilote, shader), la visionneuse retombe d'elle-même sur le dessin simple de pyqtgraph (`GLMeshItem`).
 """
 
 from __future__ import annotations
@@ -15,8 +18,8 @@ from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QLinearGradient, QPainter, QPen, QPixmap, QPolygon, QRadialGradient, QRegion
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QStackedWidget, QToolButton, QVBoxLayout, QWidget
 
-from . import fx, icons, theme
-from .geometry import ORIENTATION, display_arrays
+from . import fx, icons, lit_mesh, theme
+from .geometry import ORIENTATION, display_arrays, display_data
 from .theme import Motion, current
 from .widgets import BusyState, EmptyState, ErrorPanel, IconButton, Segmented, Toast, animate, stop_anim
 
@@ -60,7 +63,9 @@ class MeshViewer(QStackedWidget):
 
         self._view = None
         self._grid = None
-        self._item = None
+        self._item = None  # l'élément qui dessine le modèle (éclairé, ou simple en repli)
+        self._decals: list = []  # mare de lumière et ombre de contact, posées sur le sol
+        self._lit = True  # passe à False si le dessin éclairé échoue : le dessin simple prend le relais
         self._wireframe = False
         self.mode = "rotate"
         self._last: tuple | None = None  # (maillage, orientation) pour redessiner quand le thème change
@@ -144,6 +149,38 @@ class MeshViewer(QStackedWidget):
         if not self._ensure_view():
             return
         self._last = (mesh, orientation)
+        self._remove_items()
+        if not (self._lit and self._show_lit(mesh, orientation)):
+            self._show_plain(mesh, orientation)
+        self.setCurrentWidget(self._view)
+
+    def _show_lit(self, mesh, orientation) -> bool:
+        """Dessin éclairé (texture, studio, ombre). Renvoie False s'il n'a pas pu être préparé : le dessin simple prend le relais."""
+        try:
+            lit_class, decal_class = lit_mesh.make_items()
+            data = display_data(mesh, orientation=orientation)
+            item = lit_class(data, base_color=theme.MESH_COLOR[theme.current().mode], wireframe=self._wireframe)
+            item.on_failure = lambda detail, item=item: self._lit_failed(item)
+            alpha, bounds = lit_mesh.footprint_shadow(data.vertices, data.faces, data.z_min)
+            z = data.z_min + 0.002
+            glow = theme.current().color("violet")
+            pool = decal_class(lit_mesh.light_pool(), (-1.15, 1.15, -1.15, 1.15), z, strength=0.34,
+                               color=(glow.redF(), glow.greenF(), glow.blueF()), depth=1)
+            shadow = decal_class(alpha, bounds, z + 0.001, strength=0.7, color=(0.0, 0.0, 0.03), depth=2)
+        except Exception:  # noqa: BLE001
+            log.warning("Dessin éclairé non préparé, dessin simple à la place :\n%s", traceback.format_exc())
+            self._lit = False
+            return False
+        self._item, self._decals = item, [pool, shadow]
+        self._view.addItem(item)
+        for decal in self._decals:
+            self._view.addItem(decal)
+        self._grid.resetTransform()
+        self._grid.translate(0, 0, data.z_min)
+        return True
+
+    def _show_plain(self, mesh, orientation) -> None:
+        """Dessin simple de pyqtgraph (couleurs par sommet, une lumière) : repli quand le dessin éclairé n'est pas possible."""
         gl = self._gl
         mode = theme.current().mode
         vertices, faces, colors, z_min = display_arrays(mesh, orientation=orientation)
@@ -151,8 +188,6 @@ class MeshViewer(QStackedWidget):
             data = gl.MeshData(vertexes=vertices, faces=faces, vertexColors=colors)
         else:
             data = gl.MeshData(vertexes=vertices, faces=faces)
-        if self._item is not None:
-            self._view.removeItem(self._item)
         self._item = gl.GLMeshItem(
             meshdata=data,
             smooth=True,
@@ -164,15 +199,41 @@ class MeshViewer(QStackedWidget):
         self._view.addItem(self._item)
         self._grid.resetTransform()
         self._grid.translate(0, 0, z_min)
-        self.setCurrentWidget(self._view)
+
+    def _lit_failed(self, item) -> None:
+        """Appelé depuis le dessin quand l'élément éclairé échoue : on redessine plus tard (jamais en plein dessin)."""
+        if item is not self._item:
+            return
+        self._lit = False
+        QTimer.singleShot(0, self._redraw_last)
+
+    def _redraw_last(self) -> None:
+        if self._last is not None:
+            self.set_mesh(*self._last)
+
+    def _remove_items(self) -> None:
+        """Retire le modèle et son ombre de la scène et libère leur mémoire vidéo."""
+        items = [i for i in (self._item, *self._decals) if i is not None]
+        self._item, self._decals = None, []
+        if self._view is None or not items:
+            return
+        for item in items:
+            self._view.removeItem(item)
+        releasable = [i for i in items if hasattr(i, "release")]
+        if releasable and self._view.isValid():  # isValid : le contexte OpenGL existe (pas hors écran, pas avant l'affichage)
+            try:
+                self._view.makeCurrent()
+                for item in releasable:
+                    item.release()
+                self._view.doneCurrent()
+            except Exception:  # noqa: BLE001 - pas de contexte (fenêtre fermée, pas encore affichée) : rien à libérer
+                log.debug("Mémoire vidéo du modèle non libérée", exc_info=True)
 
     def clear(self) -> None:
         """Retire le modèle affiché (nouvelle image : l'ancien résultat n'est plus d'actualité)."""
         self._last = None
         self.set_auto_rotate(False)
-        if self._view is not None and self._item is not None:
-            self._view.removeItem(self._item)
-            self._item = None
+        self._remove_items()
 
     def reset_view(self) -> None:
         if self._view is not None:
@@ -185,7 +246,11 @@ class MeshViewer(QStackedWidget):
 
     def set_wireframe(self, enabled: bool) -> None:
         self._wireframe = enabled
-        if self._item is not None:
+        if self._item is None:
+            return
+        if hasattr(self._item, "set_wireframe"):
+            self._item.set_wireframe(enabled)
+        else:  # dessin simple de pyqtgraph
             self._item.opts["drawEdges"] = enabled
             self._item.update()
 

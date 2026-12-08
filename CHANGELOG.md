@@ -5,6 +5,17 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) ; nu
 ## [Non publié]
 
 ### Ajouté
+- **« Séparer les personnages… »** (sous l'image importée) : pour une image qui montre plusieurs personnages qui se touchent
+  (un enlacement, un duo), on trace un trait sur chacun (et, si besoin, sur ce qu'il faut ignorer : socle, animal, décor), le
+  logiciel sépare l'objet détouré (marcheur aléatoire de scikit-image guidé par les traits, sans modèle d'IA ni téléchargement) et
+  prépare une image par personnage, à envoyer au moteur 3D ; un trait de plus corrige une zone mal attribuée. Le détourage de
+  l'image entière est fait une seule fois ; l'image d'origine reste mémorisée pour passer d'un personnage à l'autre. Limites
+  dites dans `docs/QUALITY.md` (ce que l'autre personnage cache est inventé par le moteur ; la frontière suit les contours de
+  l'image, pas l'anatomie).
+- **Pic de mémoire vidéo mesuré** (moteur « Qualité maximale ») : pendant le calcul, `nvidia-smi` est lu toutes les 1,5 s et le
+  pic est ajouté aux remarques (« pic observé X sur Y », carte entière, autres programmes compris : c'est un minimum). Aucun chiffre
+  de consommation sur 12 Go n'est publié : c'est ce qui permet de choisir en connaissance de cause entre q4, q8, Ultra et
+  « Texture très fine ». Guide dans `docs/QUALITY.md`.
 - **Export « STL pour l'impression 3D »** : troisième format de la barre d'export (GLB / OBJ / STL), avec une petite fenêtre
   « Impression 3D » (hauteur de la figurine en mm, aplatissement du dessous). Le maillage est soudé (un `.glb` duplique les sommets
   le long des coutures de texture), nettoyé (faces dégénérées ou en double, poussières flottantes), son sens est rendu cohérent, chaque
@@ -31,6 +42,12 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) ; nu
   un calcul ; une fois les modèles téléchargés, l'archive du programme est supprimée.
 
 ### Modifié
+- **Visionneuse : la texture est enfin affichée, avec un éclairage de studio.** Avant, la visionneuse convertissait la texture du
+  modèle en couleurs par sommet (flou) et n'avait qu'une lumière fixe : un modèle TRELLIS.2 texturé paraissait mou et sombre dans
+  l'application, alors que son `.glb` était bon. Maintenant (`lit_mesh.py`) : vraie texture (sRGB, mipmaps, filtrage anisotrope),
+  normales lissées sans lignes aux coutures, trois lumières attachées à la caméra (principale, de remplissage, de contour) plus une
+  lumière ambiante, léger halo et ombre de contact sous le modèle. Si l'affichage OpenGL refuse ces réglages, la visionneuse
+  retombe seule sur l'ancien dessin. Seul l'affichage change : les fichiers exportés sont les mêmes.
 - **Usage personnel** : le logiciel n'est plus destiné à la vente. Pas de licence, de compte, d'essai ni de serveur ; le
   contrat d'utilisation (EULA) et le guide de vente sont retirés. (Le travail sur les licences reste dans le tag Git
   `licences-archive` et la branche `archive/licences`.)

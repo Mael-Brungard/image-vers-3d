@@ -9,7 +9,7 @@ de PyTorch, il utilise la carte NVIDIA directement. Ce module :
     sous `<données>/engines/trellis` ; les poids sont des GGUF « q4 » (6,5 Go, prévus pour les cartes de 12 Go) ;
   - lance le programme dans un processus séparé et relaie son avancement ;
   - si la mémoire vidéo ne suffit pas en 1024, refait automatiquement le calcul en 512 ;
-  - charge le .glb obtenu pour l'aperçu et sait l'exporter (GLB identique, ou OBJ avec texture).
+  - charge le .glb obtenu (aperçu et maillage texturé pour la visionneuse) et sait l'exporter (GLB identique, ou OBJ avec texture).
 
 Ce module n'importe ni PyTorch ni Qt : il se teste seul, avec un faux programme (tests/scenarios/trellis_runner.py).
 Variables d'environnement : THREEREX_TRELLIS_QUANT (q4 par défaut, q8 = plus fidèle mais ~10 Go),
@@ -71,6 +71,7 @@ MODEL_FILES = (
 SMOKE_TIMEOUT = 60  # contrôle de démarrage du programme après son installation
 TIMEOUT_SECONDS = 45 * 60  # un calcul en 1024 dure quelques minutes ; au-delà, le programme est arrêté
 HEARTBEAT_SECONDS = 2.0
+VRAM_POLL_SECONDS = 1.5  # relevé de la mémoire vidéo pendant un calcul (voir `read_vram`)
 
 
 @dataclass(frozen=True)
@@ -106,6 +107,7 @@ MEMORY_HINT = (
     "Mémoire vidéo insuffisante, même en 512. Ferme les autres programmes qui utilisent la carte graphique "
     "(jeux, navigateur avec accélération, autres générateurs 3D) puis réessaie, ou utilise le moteur TripoSR."
 )
+VRAM_NOTE = "Mémoire vidéo : pic observé {peak} sur {total} (toute la carte, autres programmes compris)."
 FALLBACK_NOTE = "Mémoire vidéo insuffisante en {old} : le modèle a été refait en {new}."
 FALLBACK_TEXTURE_NOTE = "Mémoire vidéo insuffisante avec la texture très fine : le modèle a été refait avec la texture standard."
 MEMORY_HINT_Q8 = " Tu utilises la précision Haute (poids q8) : repasse en Standard, elle demande moins de mémoire."
@@ -213,6 +215,23 @@ def has_nvidia_driver(windows: bool | None = None, system_root: str | None = Non
         if (system / "nvcuda.dll").is_file():
             return True
     return shutil.which("nvidia-smi") is not None
+
+
+def read_vram() -> tuple[int, int] | None:
+    """(mémoire utilisée, mémoire totale) de la carte NVIDIA n° 0, en Mo, lues par `nvidia-smi` ; None si introuvable.
+    C'est la carte entière : le bureau, le navigateur et les autres programmes comptent aussi."""
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return None
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    try:
+        out = subprocess.run([exe, "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=8, creationflags=flags)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    lines = out.stdout.strip().splitlines() if out.returncode == 0 else []
+    match = re.fullmatch(r"\s*(\d+)\s*,\s*(\d+)\s*", lines[0]) if lines else None
+    return (int(match.group(1)), int(match.group(2))) if match else None
 
 
 def human_size(n: float) -> str:
@@ -344,18 +363,29 @@ def background_mode(image: Image.Image, remove_bg: bool) -> str:
     return "birefnet" if remove_bg else "threshold"
 
 
-def load_preview(glb_path: Path) -> trimesh.Trimesh:
-    """Charge le .glb et le convertit en maillage à couleurs par sommet (la visionneuse n'affiche pas les textures)."""
+def load_previews(glb_path: Path) -> tuple[trimesh.Trimesh, trimesh.Trimesh | None]:
+    """Charge le .glb et renvoie (aperçu à couleurs par sommet, maillage texturé).
+
+    Le premier sert de repli et à tout ce qui n'a besoin que de couleurs ; le second garde la vraie texture, que la
+    visionneuse affiche (None si le fichier n'en a pas : le maillage est alors déjà sans texture)."""
     mesh = trimesh.load(str(glb_path), force="mesh", process=False)
     if not isinstance(mesh, trimesh.Trimesh) or len(mesh.faces) == 0:
         raise RuntimeError("Le moteur a produit un fichier sans maillage utilisable.")
+    textured = mesh if getattr(mesh.visual, "kind", None) == "texture" else None
     preview = mesh.copy()
     try:
         preview.visual = preview.visual.to_color()
     except Exception:  # noqa: BLE001 - texture illisible : l'aperçu reste gris, l'export garde la vraie texture
         log.warning("Couleurs de l'aperçu non calculées", exc_info=True)
     preview.metadata.clear()
-    return preview
+    if textured is not None:
+        textured.metadata.clear()
+    return preview, textured
+
+
+def load_preview(glb_path: Path) -> trimesh.Trimesh:
+    """Aperçu à couleurs par sommet seul (voir `load_previews`)."""
+    return load_previews(glb_path)[0]
 
 
 def export_glb(glb: bytes, path: Path, rotation: np.ndarray | None = None) -> Path:
@@ -398,9 +428,12 @@ def reset_cancel() -> None:
 
 class TrellisRunner:
     def __init__(self, base: Path | None = None, launcher: list[str] | None = None, quant: str | None = None,
-                 windows: bool | None = None, nvidia: bool | None = None) -> None:
+                 windows: bool | None = None, nvidia: bool | None = None, vram_reader=None) -> None:
         """`launcher` : commande de remplacement du programme (tests) ; sinon `trellis-cli.exe` installé sous `base`.
-        `windows`, `nvidia` : forcent le système et la présence d'un pilote NVIDIA (tests) ; par défaut, ceux de la machine."""
+        `windows`, `nvidia` : forcent le système et la présence d'un pilote NVIDIA (tests) ; par défaut, ceux de la machine.
+        `vram_reader` : remplace `read_vram` (tests)."""
+        self.vram_reader = vram_reader or read_vram
+        self.last_vram: dict | None = None  # {"baseline_mb", "peak_mb", "total_mb"} du dernier calcul, ou None
         self.base = Path(base) if base else paths.TRELLIS_DIR
         self.quant = quant or os.environ.get("THREEREX_TRELLIS_QUANT") or DEFAULT_QUANT
         override = os.environ.get("THREEREX_TRELLIS_EXE")
@@ -538,8 +571,9 @@ class TrellisRunner:
         return attempts
 
     def generate(self, image: Image.Image, quality: str, remove_bg: bool, seed: int, progress, texture: str = "standard") -> dict:
-        """Image -> {"glb": octets du .glb, "mesh": maillage d'aperçu, "notes": [...], "res": résolution utilisée,
-        "fine": texture très fine utilisée}. `texture` : « standard » ou « fine »."""
+        """Image -> {"glb": octets du .glb, "mesh": aperçu à couleurs par sommet, "mesh_view": maillage texturé pour la
+        visionneuse (ou None), "notes": [...], "res": résolution utilisée, "fine": texture très fine utilisée, "vram": relevé de mémoire vidéo ou None}.
+        `texture` : « standard » ou « fine »."""
         if not self.ready():
             raise RuntimeError(NOT_INSTALLED)
         preset = PRESETS[quality]
@@ -569,7 +603,13 @@ class TrellisRunner:
             if not output.exists() or output.stat().st_size == 0:
                 raise RuntimeError("Le moteur n'a produit aucun fichier. Voir le journal pour le détail.")
             progress("Lecture du modèle…")
-            return {"glb": output.read_bytes(), "mesh": load_preview(output), "notes": notes, "res": current.res, "fine": fine}
+            preview, textured = load_previews(output)
+            vram = self.last_vram
+            if vram:
+                notes.append(VRAM_NOTE.format(peak=human_size(vram["peak_mb"] * 1e6 * 1.048576),
+                                              total=human_size(vram["total_mb"] * 1e6 * 1.048576)))
+            return {"glb": output.read_bytes(), "mesh": preview, "mesh_view": textured, "notes": notes,
+                    "res": current.res, "fine": fine, "vram": vram}
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
@@ -627,6 +667,15 @@ class TrellisRunner:
         phase = [title]
         finished = threading.Event()
         timed_out = threading.Event()
+        self.last_vram = None
+        before = self.vram_reader()
+        seen = {"peak": before[0] if before else 0, "total": before[1] if before else 0}
+
+        def watch_vram() -> None:  # pic de mémoire vidéo : échantillonné, donc « au moins » cette valeur
+            while not finished.wait(VRAM_POLL_SECONDS):
+                reading = self.vram_reader()
+                if reading:
+                    seen["peak"], seen["total"] = max(seen["peak"], reading[0]), reading[1]
 
         def beat() -> None:  # sans nouvelle ligne du programme, l'utilisateur doit quand même voir que ça avance
             while not finished.wait(HEARTBEAT_SECONDS):
@@ -640,8 +689,10 @@ class TrellisRunner:
         watchdog = threading.Timer(TIMEOUT_SECONDS, stop)
         watchdog.daemon = True
         helper = threading.Thread(target=beat, daemon=True)
+        meter = threading.Thread(target=watch_vram, daemon=True)
         watchdog.start()
         helper.start()
+        meter.start()
         tail: deque[str] = deque(maxlen=120)
         oom = gpu = False  # relevés pendant tout le calcul : un message ancien sortirait de la fin du journal
         try:
@@ -665,6 +716,10 @@ class TrellisRunner:
             _LIVE.discard(proc)
             if proc.poll() is None:
                 proc.kill()
+        if seen["total"]:
+            self.last_vram = {"baseline_mb": before[0] if before else 0, "peak_mb": seen["peak"], "total_mb": seen["total"]}
+            log.info("Mémoire vidéo : %s Mo utilisés avant, pic observé %s Mo sur %s Mo", self.last_vram["baseline_mb"],
+                     seen["peak"], seen["total"])
         if _CANCEL.is_set():
             raise RuntimeError(CANCELLED)
         if timed_out.is_set():

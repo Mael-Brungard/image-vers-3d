@@ -35,6 +35,36 @@ Les options ajoutées ensuite (`--res 1536`, `--atlas 4096`, `--tex-res 1024`, p
 et leur consommation de mémoire sur 12 Go ne sont connus que par essai** : c'est pourquoi elles sont étiquetées « expérimental »
 et accompagnées d'un repli automatique.
 
+## Mesurer la mémoire vidéo sur ta carte
+
+Aucune consommation sur 12 Go n'est publiée, donc la seule réponse fiable est la mesure. Après chaque génération « Qualité
+maximale », les remarques disent « Mémoire vidéo : pic observé X sur Y ». C'est lu avec `nvidia-smi` toutes les 1,5 s : c'est la
+mémoire de **toute la carte** (les autres programmes, dont l'affichage de Windows, comptent) et un pic très court peut passer entre
+deux lectures. Lis-le comme « au moins ». Pour décider quoi activer :
+
+1. Ferme les programmes lourds (navigateur, jeux), lance **Détaillé** avec les poids q4 : note le pic.
+2. Si le pic reste sous environ 10 Go, essaie la précision **Haute (q8)** puis **Texture très fine**, une option à la fois.
+3. Si une option fait retomber le calcul sur une qualité plus basse, le message du logiciel le dit : garde la combinaison
+   précédente.
+
+## Ce que la « passe de texture » ne fait pas
+
+Un agrandissement de la texture par IA (ou une re-projection de l'image de départ sur le maillage) n'est **pas** dans le logiciel :
+l'agrandissement invente des détails qui ne sont pas dans ton image (et sa fidélité ne se vérifie pas ici), la re-projection
+exige la position exacte de la caméra, que le moteur ne fournit pas. Les vrais leviers de netteté sont ceux de la table
+ci-dessous : image de départ, 1024 ou 1536, « Texture très fine ». La visionneuse, elle, affichait mal la texture (couleurs par
+sommet et une seule lumière) : c'est corrigé, voir le journal des changements, et c'est ce qui change le plus l'impression de netteté
+dans l'application.
+
+## Séparer les personnages
+
+Pour une image qui montre plusieurs personnages qui se touchent, le bouton « Séparer les personnages… » donne une image par
+personnage (trait sur chacun, résultat vérifiable avant de l'envoyer). C'est un découpage par contours de couleur, pas par
+anatomie : une zone mal attribuée se corrige avec un trait de plus. Ce qu'un personnage cache de l'autre n'existe pas dans
+l'image : le moteur l'invente, et c'est la limite du procédé. Le plus propre pour une scène : un modèle par personnage, puis les
+réunir sur un même socle dans Blender. Non essayé ici sur le vrai détourage U²-Net (essayé avec le détourage de repli par les
+bords et sur des images de test).
+
 ## Faut-il s'attendre à Meshy ?
 
 Meshy est un service propriétaire (Meshy 6 : textures 2K PBR, remaillage en quadrilatères) ; son modèle n'est pas public et
@@ -86,7 +116,8 @@ plateau (Z vers le haut). Le rapport affiché après l'enregistrement donne ce q
   de l'interface avec un faux moteur. **Pas testé** : un vrai modèle sorti de TRELLIS.2, ni une vraie impression ; la taille au sol
   annoncée dans la fenêtre est approximative (le dessous aplati la modifie un peu).
 - Pour une scène à plusieurs personnages (un enlacement, par exemple), le modèle fusionne ce qui se touche et invente ce que
-  l'image cache : mieux vaut un personnage par image, puis les réunir sur un même socle dans Blender.
+  l'image cache : mieux vaut un personnage par image (bouton « Séparer les personnages… »), puis les réunir sur un même socle
+  dans Blender.
 
 ## Pistes non faites, par ordre d'intérêt
 

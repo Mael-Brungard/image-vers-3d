@@ -268,7 +268,7 @@ QFrame#chip {{ background: {rgba('bg-panel', 0.9)}; border: 1px solid {c['border
 QFrame#floatBar {{ background: {rgba('bg-panel', 0.88)}; border: 1px solid {c['border']}; border-radius: {r_panel}px; }}
 QFrame#toast {{ background: {c['bg-raised']}; border: 1px solid {c['violet']}; border-radius: {r_panel}px; }}
 QFrame#errorPanel {{ background: {c['bg-panel']}; border: 1px solid {c['danger']}; border-radius: {r_panel}px; }}
-QDialog#printDialog {{ background: {c['bg-panel']}; }}
+QDialog#printDialog, QDialog#splitDialog {{ background: {c['bg-panel']}; }}
 QFrame#separator {{ background: {c['border']}; border: none; max-height: 1px; min-height: 1px; }}
 
 QLabel#appName {{ font-size: {p(16)}px; font-weight: 600; }}

@@ -47,6 +47,18 @@ ruff check .                # analyse statique
 - Les tests n'écrivent jamais dans ton dossier de données : `tests/conftest.py` pointe `THREEREX_DATA` vers un dossier
   temporaire et force Qt en mode hors écran.
 
+- Le dessin OpenGL de la visionneuse (`src/threerex/lit_mesh.py`) ne peut pas se tester en mode hors écran de Qt (pas de
+  contexte OpenGL). La CI ne vérifie que sa logique (normales, données d'affichage, ombre, repli). Sur un poste avec un
+  affichage, ou sous Linux avec `xvfb-run` et Mesa :
+
+  ```bash
+  THREEREX_TEST_GL=1 QT_QPA_PLATFORM=xcb xvfb-run -a python -m pytest tests/test_lit_mesh.py
+  ```
+
+  Ce test dessine un vrai modèle et vérifie que l'image n'est ni vide ni noire.
+- Un test qui attend un calcul tournant dans un autre fil (la séparation des personnages) doit patienter avec `time.sleep` et
+  non `QTest.qWait` : ce dernier garde le verrou de Python et ralentit le calcul d'un facteur 30 (voir `tests/test_split_dialog.py`).
+
 **Ce que les tests ne couvrent pas** : le calcul réel de TripoSR sur carte NVIDIA, la visionneuse OpenGL sur un vrai affichage,
 l'installateur sur un ordinateur d'utilisateur. Voir [BUILD_AND_RELEASE.md](BUILD_AND_RELEASE.md#validation-sur-un-vrai-ordinateur).
 

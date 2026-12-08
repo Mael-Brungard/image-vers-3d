@@ -133,6 +133,74 @@ def test_generate_builds_the_command_and_returns_a_coloured_preview(tmp_path, fa
     assert list((runner.base / "work").iterdir()) == []  # dossier de travail supprimé
 
 
+def test_generate_also_returns_the_textured_mesh_for_the_viewer(tmp_path, fast):
+    """L'aperçu à couleurs par sommet sert de repli ; la visionneuse reçoit le maillage avec sa vraie texture."""
+    runner = make_runner(tmp_path)
+    result = runner.generate(image(), "detaille", True, 7, lambda m: None)
+    view = result["mesh_view"]
+    assert view is not None and view.visual.kind == "texture" and len(view.visual.uv) == len(view.vertices)
+    assert result["mesh"].visual.kind == "vertex"
+    assert len(view.vertices) == len(result["mesh"].vertices)
+
+
+def test_generate_reports_the_video_memory_peak(tmp_path, fast, monkeypatch):
+    """Sur une carte de 12 Go, le seul moyen de savoir ce qui passe (précision Haute, 1536, texture fine) est de mesurer."""
+    monkeypatch.setattr(tr, "VRAM_POLL_SECONDS", 0.05)
+    readings = iter([(1500, 12282), (6200, 12282), (9800, 12282), (9100, 12282)])
+    last = [(1500, 12282)]
+
+    def reader():
+        last[0] = next(readings, last[0])
+        return last[0]
+
+    runner = make_runner(tmp_path)
+    runner.vram_reader = reader
+    result = runner.generate(image(), "detaille", True, 7, lambda m: None)
+    assert result["vram"]["total_mb"] == 12282 and result["vram"]["baseline_mb"] == 1500
+    assert result["vram"]["peak_mb"] >= 6200  # échantillonné : au moins ce qui a été vu pendant le calcul
+    assert any(n.startswith("Mémoire vidéo : pic observé") and "sur 12,9 Go" in n for n in result["notes"])
+
+
+def test_no_video_memory_note_without_nvidia_smi(tmp_path, fast):
+    runner = make_runner(tmp_path)
+    runner.vram_reader = lambda: None
+    result = runner.generate(image(), "detaille", True, 7, lambda m: None)
+    assert result["vram"] is None and result["notes"] == []
+
+
+def test_read_vram_parses_nvidia_smi(monkeypatch):
+    """`nvidia-smi` est remplacé par un double : le test ne dépend ni du système ni d'une carte."""
+    answer = {"out": "2048, 12282\n", "code": 0}
+
+    def fake_run(command, **kwargs):
+        assert command[1:] == ["--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"]
+        return subprocess_result(answer["code"], answer["out"])
+
+    class subprocess_result:
+        def __init__(self, returncode, stdout):
+            self.returncode, self.stdout = returncode, stdout
+
+    monkeypatch.setattr(tr.shutil, "which", lambda name: "nvidia-smi")
+    monkeypatch.setattr(tr.subprocess, "run", fake_run)
+    assert tr.read_vram() == (2048, 12282)
+    answer["out"] = "2048, 12282\n1000, 8000\n"  # deux cartes : la première
+    assert tr.read_vram() == (2048, 12282)
+    answer["out"] = "N/A, 12282\n"
+    assert tr.read_vram() is None
+    answer.update(out="", code=9)
+    assert tr.read_vram() is None
+    monkeypatch.setattr(tr.shutil, "which", lambda name: None)
+    assert tr.read_vram() is None
+
+
+def test_load_previews_without_a_texture(tmp_path):
+    glb = tmp_path / "gris.glb"
+    trimesh.creation.box().export(str(glb))
+    preview, view = tr.load_previews(glb)
+    assert view is None and len(preview.faces) == 12
+    assert tr.load_preview(glb).faces.shape == preview.faces.shape
+
+
 @pytest.mark.parametrize(
     "quality, res, steps",
     [("rapide", "512", "12"), ("detaille", "1024", "12"), ("maximum", "1024", "24"), ("ultra", "1536", "12")],

@@ -74,7 +74,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import APP_NAME, __version__, fx, icons, paths, printing, theme
+from . import APP_NAME, __version__, characters, fx, icons, paths, printing, theme
 from .creations import CreationStore
 from .geometry import IDENTITY, ORIENTATION, rotation
 from .image_checks import IMAGE_PROMPT, check_image
@@ -82,6 +82,7 @@ from .mesh_tools import prepare_for_export
 from .pages import CreationsPage, SettingsPage
 from .print_dialog import PrintDialog
 from .printing import PrintOptions
+from .split_dialog import SplitDialog
 from .theme import Motion
 from .triposg_runner import INSTALL_HINT, TripoSGRunner
 from .trellis_runner import NOT_INSTALLED, PRESETS as TRELLIS_PRESETS, QUANTS, TrellisRunner, cancel_all as cancel_trellis, export_glb, human_size
@@ -203,7 +204,7 @@ class Engine:
 
     def generate_trellis(self, image: Image.Image, quality: str, remove_bg: bool, seed: int, progress,
                          texture: str = "standard") -> dict:
-        """{"glb": octets du .glb, "mesh": maillage d'aperçu, "notes": [...], "res": résolution, "fine": texture fine}."""
+        """{"glb": octets du .glb, "mesh": aperçu, "mesh_view": maillage texturé, "notes": [...], "res": résolution, "fine": texture fine}."""
         self._release_gpu()
         return self.trellis.generate(image, quality, remove_bg, seed, progress, texture)
 
@@ -257,6 +258,26 @@ class Engine:
         white = Image.new("RGB", cut.size, (255, 255, 255))
         white.paste(cut, mask=cut.getchannel("A"))
         return white, cut
+
+    def foreground(self, image: Image.Image, progress) -> np.ndarray:
+        """Détourage de l'objet, à la taille de l'image (alpha float 0..1) : sert à séparer les personnages. Image déjà
+        détourée : son alpha. Sinon U²-Net (le détourage de TripoSR) ; s'il échoue ou donne un résultat inutilisable,
+        estimation par les bords de l'image (correcte pour un fond uni seulement)."""
+        if characters.has_transparency(image):
+            return characters.foreground_alpha(image)
+        try:
+            session = self._rembg_session(True, progress)
+            progress("Détourage de l'image…")
+            cut = self._module().remove_background(image.convert("RGB"), session).convert("RGBA")
+            alpha = np.asarray(cut.getchannel("A"), dtype=np.float32) / 255.0
+            if alpha.shape != (image.height, image.width):
+                alpha = np.asarray(Image.fromarray(alpha, mode="F").resize(image.size, Image.Resampling.BILINEAR))
+            if 0.01 < float((alpha > 0.5).mean()) < 0.995:
+                return alpha
+            log.warning("Détourage inutilisable (%.1f %% de l'image) : estimation par les bords", 100 * float((alpha > 0.5).mean()))
+        except (Exception, SystemExit):  # noqa: BLE001 - jamais bloquant (le module 3D quitte avec SystemExit s'il est mal installé)
+            log.warning("Détourage par l'IA impossible pour séparer les personnages :\n%s", traceback.format_exc())
+        return characters.foreground_alpha(image)
 
     def generate(self, prepared: Image.Image, resolution: int, progress):
         self._ensure_model(progress)
@@ -358,6 +379,7 @@ QUALITY_HINTS = {
 FAILURE_TITLES = {
     "generate": "La génération a échoué",
     "preview": "Le détourage a échoué",
+    "split": "La séparation a échoué",
     "save": "L'enregistrement a échoué",
     "install": "L'installation du moteur a échoué",
 }
@@ -417,6 +439,7 @@ class MainWindow(QMainWindow):
 
         self.input_image: Image.Image | None = None
         self.input_name = "modele"
+        self._split_state: dict | None = None  # image d'origine, détourage et nom, pour passer d'un personnage à l'autre
         self.result: dict | None = None  # variante affichée (un des éléments de self.variants)
         self.variants: list[dict] = []
         self._problems: list[str] = []
@@ -561,6 +584,15 @@ class MainWindow(QMainWindow):
         self.drop.viewChanged.connect(self._on_view_changed)
         self.btn_open, self.btn_paste = self.drop.btn_open, self.drop.btn_paste
         iv.addWidget(self.drop, 1)
+        self.btn_split = make_button("Séparer les personnages…", kind="ghost", icon="scissors", name="btn_split",
+                                     icon_role="text-secondary")
+        self.btn_split.setToolTip(
+            "L'image montre plusieurs personnages ? Trace un trait sur chacun : ThreeRex les sépare pour que tu les génères\n"
+            "un par un. Deux personnages qui se touchent sont fusionnés par le moteur 3D ; séparés, ils sortent bien mieux."
+        )
+        self.btn_split.clicked.connect(self.on_split)
+        self.btn_split.setVisible(False)
+        iv.addWidget(self.btn_split, 0, Qt.AlignmentFlag.AlignHCenter)
         lv.addWidget(self.import_panel)
 
         # --- réglages avancés
@@ -1187,6 +1219,8 @@ class MainWindow(QMainWindow):
         error = self._error is not None
 
         self.drop.setControlsEnabled(not busy)
+        self.btn_split.setVisible(self.input_image is not None)
+        self.btn_split.setEnabled(not busy)
         for w in (self.cmb_engine, self.cmb_quality, self.chk_bg, self.sld_ratio, self.chk_color, self.spn_seed,
                   self.btn_install_engine, self.cmb_precision, self.chk_texture, self.spn_variants, self.seg_variant):  # les réglages sont lus au lancement : les figer évite un calcul incohérent
             w.setEnabled(not busy)
@@ -1300,8 +1334,11 @@ class MainWindow(QMainWindow):
         self.set_input(image)
         self.settings.setValue("last_image_dir", str(Path(path).parent))
 
-    def set_input(self, image: Image.Image) -> None:
+    def set_input(self, image: Image.Image, keep_split: bool = False) -> None:
+        """`keep_split` : l'image vient de « Séparer les personnages » ; on garde l'image d'origine pour les autres personnages."""
         self.tabs.setCurrentIndex(TAB_STUDIO)
+        if not keep_split:
+            self._split_state = None
         self.input_image = image
         self.drop.set_image(image)
         # une nouvelle image rend l'ancien modèle caduc : on repart d'un état propre
@@ -1384,7 +1421,8 @@ class MainWindow(QMainWindow):
         self._task_kind, self._retry, self._error = kind, retry, None
         self._tip_override = ""
         self.viewport.toast.hide_now()
-        titles = {"generate": "Génération en cours", "preview": "Détourage en cours", "save": "Export en cours",
+        titles = {"generate": "Génération en cours", "preview": "Détourage en cours", "split": "Détourage en cours",
+                  "save": "Export en cours",
                   "install": "Installation du moteur en cours"}
         self.viewport.busy.title.setText(titles.get(kind, "Travail en cours"))
         # la reconstruction animée part de l'image envoyée au moteur ; sans image (installation), le globe tourne
@@ -1516,6 +1554,38 @@ class MainWindow(QMainWindow):
 
         self.run_task(job, done, kind="preview", retry=self.on_preview)
 
+    def on_split(self) -> None:
+        """Ouvre la fenêtre « Séparer les personnages » (le détourage de l'image entière est calculé la première fois)."""
+        if self._task is not None or not self._require_image():
+            return
+        if self._split_state is not None:
+            self._open_split(self._split_state)
+            return
+        image, name, engine = self.input_image, self.input_name, self.engine
+
+        def job(progress, partial):
+            return engine.foreground(image, progress)
+
+        def done(alpha):
+            self._split_state = {"source": image, "alpha": alpha, "name": name}
+            self._open_split(self._split_state)
+
+        self.run_task(job, done, kind="split", retry=self.on_split)
+
+    def _open_split(self, state: dict) -> None:
+        dialog = SplitDialog(self, state["source"], state["alpha"])
+        enable_dark_titlebar(dialog)
+        if not dialog.exec() or dialog.chosen_image is None:
+            self.set_status("Séparation fermée sans choix. Ton image est inchangée.")
+            return
+        number = dialog.chosen_index
+        self.input_name = f"{state['name']}_perso{number}"
+        self.set_input(dialog.chosen_image, keep_split=True)
+        self.set_status(
+            f"Personnage {number} prêt ({dialog.chosen_image.width} × {dialog.chosen_image.height}). Clique sur « Générer la 3D ». "
+            "Pour un autre personnage : « Séparer les personnages » à nouveau."
+        )
+
     def on_install_engine(self) -> None:
         """Télécharge le programme et les poids de TRELLIS.2 (une seule fois ; la reprise est automatique)."""
         if self._task is not None:
@@ -1564,8 +1634,9 @@ class MainWindow(QMainWindow):
                         problems.append(f"La variante {k + 1} n'a pas abouti : {str(exc).splitlines()[0]}")
                         break
                     done.append({"engine": "trellis", "prepared": None, "mesh": made["mesh"], "mesh_export": made["mesh"],
-                                 "glb": made["glb"], "scene_codes": None, "extra": IDENTITY.copy(), "notes": made["notes"],
-                                 "seed": opts.seed + k, "res": made.get("res"), "fine": made.get("fine", False)})
+                                 "mesh_view": made.get("mesh_view"), "glb": made["glb"], "scene_codes": None,
+                                 "extra": IDENTITY.copy(), "notes": made["notes"], "seed": opts.seed + k,
+                                 "res": made.get("res"), "fine": made.get("fine", False)})
                 return {"engine": "trellis", "variants": done, "problems": problems}
             if opts.engine == "triposg":
                 prepared, cut = engine.prepare_triposg(image, opts.remove_bg, opts.ratio, progress)
@@ -1583,6 +1654,12 @@ class MainWindow(QMainWindow):
                     "scene_codes": scene_codes, "extra": IDENTITY.copy(), "notes": []}
 
         self.run_task(job, self._generated, on_partial=self.show_prepared, kind="generate", retry=self.on_generate)
+
+    @staticmethod
+    def _display_mesh(result: dict):
+        """Maillage que la visionneuse dessine : celui avec la vraie texture quand le moteur en a produit une."""
+        view = result.get("mesh_view")
+        return view if view is not None else result["mesh"]
 
     @staticmethod
     def _orientation(result: dict):
@@ -1624,7 +1701,7 @@ class MainWindow(QMainWindow):
         if result["prepared"] is not None:
             self.drop.set_prepared(result["prepared"])
         mesh = result["mesh"]
-        self.viewer.set_mesh(mesh, orientation=self._orientation(result))
+        self.viewer.set_mesh(self._display_mesh(result), orientation=self._orientation(result))
         if self.seg_variant.count() > 1:
             self._syncing_variant = True
             self.seg_variant.setCurrentIndex(index)
@@ -1661,7 +1738,7 @@ class MainWindow(QMainWindow):
         step = rotation("y", 90) if kind == "turn" else rotation("x", -90)
         for variant in self.variants or [self.result]:  # même sortie du moteur : la correction vaut pour toutes les variantes
             variant["extra"] = step @ variant["extra"]
-        self.viewer.set_mesh(self.result["mesh"], orientation=self._orientation(self.result))
+        self.viewer.set_mesh(self._display_mesh(self.result), orientation=self._orientation(self.result))
 
     def on_save(self) -> None:
         if self.result is None or self._task is not None:

@@ -43,7 +43,10 @@ Détails : [docs/DESIGN.md](docs/DESIGN.md).
 ## Ce que fait le logiciel
 
 - Charge une image (fichier ou presse-papiers), retire le fond, génère un modèle 3D coloré.
-- Visionneuse 3D intégrée : pivoter, déplacer, zoomer, réinitialiser, plein écran (F11), boutons pour corriger l'orientation.
+- Visionneuse 3D intégrée : texture du modèle (TRELLIS.2) affichée telle quelle, éclairage de studio, pivoter, déplacer, zoomer, réinitialiser, plein
+  écran (F11), boutons pour corriger l'orientation.
+- « Séparer les personnages… » : pour une image à plusieurs personnages qui se touchent, un trait sur chacun, puis une image par
+  personnage à générer.
 - « Mes créations » : retrouve les modèles enregistrés (vignette, moteur, taille, date) ; retirer une carte ne supprime jamais le fichier.
 - Export `.glb` (couleurs, normales) ou `.obj` avec vraie texture, maillage allégé et nettoyé (pas de fragments flottants).
 - Export `.stl` **pour l'impression 3D** : surface réparée et fermée, mise à l'échelle à la hauteur voulue (en mm), posée à plat, avec
